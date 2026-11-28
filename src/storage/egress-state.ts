@@ -395,23 +395,38 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], startHigh?:
             }
             view.splice(s, e - s + 1);
         } else {
+            // #7758 pass 1: validate the rid→msgid cross-check and retire the
+            // U target's OLD number. The new number is assigned in pass 2,
+            // after every old number in the batch has retired — so a re-home
+            // U (0→N) may take a number a demote U (N→0) frees in the same
+            // batch, regardless of their order in the op array (the diff
+            // emits U ops in view order, so the re-home can precede the
+            // demote that frees its target number).
             const i = idxOf(op.rid);
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
             // Cross-check: the flow row's msgid column must name the same
             // row the rid resolves to — a stale column is corruption.
             if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
-            if (typeof op.num === "number") {
-                if (row.num > 0) liveNums.delete(row.num);
-                if (op.num > 0) {
-                    if (liveNums.has(op.num)) throw new EgressStateCorruptError(sessionId, `cited number ${op.num} is already live (msgid ${op.msgid})`);
-                    liveNums.add(op.num);
-                }
-                row.num = op.num;
-                num = Math.max(num, op.num);
-            }
-            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
+            if (typeof op.num === "number" && row.num > 0) liveNums.delete(row.num);
         }
+    }
+    // #7758 pass 2: assign the U new numbers + update bytes/role. Every old
+    // number was retired in pass 1, so a re-home U can use a number a demote
+    // U freed in the same batch.
+    for (const op of ops) {
+        if (op.type !== "U") continue;
+        const i = idxOf(op.rid);
+        const row = view[i];
+        if (typeof op.num === "number") {
+            if (op.num > 0) {
+                if (liveNums.has(op.num)) throw new EgressStateCorruptError(sessionId, `cited number ${op.num} is already live (msgid ${op.msgid})`);
+                liveNums.add(op.num);
+            }
+            row.num = op.num;
+            num = Math.max(num, op.num);
+        }
+        view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
     }
     return view;
 }
